@@ -13,13 +13,16 @@ create table private.listings(
   user_id uuid primary key references private.profiles on delete cascade,
   subj text not null, topics text not null default '', bio text not null default '',
   langs jsonb not null, cov jsonb not null default '[]', av jsonb not null,
-  one boolean not null, grp boolean not null, updated_at timestamptz not null default now());
+  one boolean not null, grp boolean not null,
+  p_one int check (p_one between 1 and 10000), p_grp int check (p_grp between 1 and 10000), credit boolean not null default true, /* rupees an hour; students pay tutors directly */
+  updated_at timestamptz not null default now());
 create table private.bookings(
   id uuid primary key default gen_random_uuid(),
   tutor uuid not null references private.profiles on delete cascade,
   student uuid references private.profiles on delete set null,
   subj text not null, topic text not null default '', fmt text not null check (fmt in ('one','group')),
-  amt numeric(4,1) not null check (amt>0), at timestamptz not null,
+  pay text not null default 'credit' check (pay in ('money','credit')), /* money is only recorded here, PeerUp never handles it */
+  amt numeric(7,1) not null check (amt>0), at timestamptz not null,
   state text not null default 'new' check (state in ('new','up','done','no','off')),
   link text, stars smallint check (stars between 1 and 5), review text, created_at timestamptz not null default now(),
   check (tutor<>student));
@@ -98,10 +101,10 @@ create function private.check_text(x text) returns void language plpgsql immutab
 declare p text := private.problem(coalesce(x,'')); begin if p is not null then raise exception '%',p; end if; end $$;
 
 create function private.refund(b private.bookings) returns void language sql set search_path='' as $$
-  insert into private.ledger(user_id,amt,kind,what,booking) select b.student,b.amt,'refund','Refund: '||b.subj||' class',b.id where b.student is not null
+  insert into private.ledger(user_id,amt,kind,what,booking) select b.student,b.amt,'refund','Refund: '||b.subj||' class',b.id where b.student is not null and b.pay='credit'
   on conflict do nothing $$;
 create function private.pay(b private.bookings) returns void language sql set search_path='' as $$
-  insert into private.ledger(user_id,amt,kind,what,booking) values(b.tutor,b.amt,'teach','Taught '||b.subj,b.id) on conflict do nothing $$;
+  insert into private.ledger(user_id,amt,kind,what,booking) select b.tutor,b.amt,'teach','Taught '||b.subj,b.id where b.pay='credit' on conflict do nothing $$;
 
 /* unanswered requests expire with a refund; accepted classes complete by themselves after 3 days */
 create function private.settle(u uuid) returns void language plpgsql set search_path='' as $$
@@ -139,8 +142,8 @@ begin
    'listing',(select to_jsonb(l)-'user_id'-'updated_at' from private.listings l where user_id=v),
    'balance',private.balance(v),
    'ledger',(select coalesce(jsonb_agg(jsonb_build_object('t',private.ms(created_at),'amt',amt,'what',what) order by id desc),'[]') from (select * from private.ledger where user_id=v order by id desc limit 100) x),
-   'bookings',(select coalesce(jsonb_agg(jsonb_build_object('id',b.id,'tid',b.tutor,'name',t.name,'subj',b.subj,'topic',b.topic,'fmt',b.fmt,'amt',b.amt,'at',private.ms(b.at),'state',b.state,'link',b.link,'stars',b.stars) order by b.at),'[]') from private.bookings b join private.profiles t on t.id=b.tutor where b.student=v),
-   'requests',(select coalesce(jsonb_agg(jsonb_build_object('id',b.id,'sid',b.student,'name',coalesce(s.name,'Former student'),'subj',b.subj,'topic',b.topic,'fmt',b.fmt,'amt',b.amt,'at',private.ms(b.at),'state',b.state,'link',b.link,'stars',b.stars) order by b.at),'[]') from private.bookings b left join private.profiles s on s.id=b.student where b.tutor=v),
+   'bookings',(select coalesce(jsonb_agg(jsonb_build_object('id',b.id,'tid',b.tutor,'name',t.name,'subj',b.subj,'topic',b.topic,'fmt',b.fmt,'pay',b.pay,'amt',b.amt,'at',private.ms(b.at),'state',b.state,'link',b.link,'stars',b.stars) order by b.at),'[]') from private.bookings b join private.profiles t on t.id=b.tutor where b.student=v),
+   'requests',(select coalesce(jsonb_agg(jsonb_build_object('id',b.id,'sid',b.student,'name',coalesce(s.name,'Former student'),'subj',b.subj,'topic',b.topic,'fmt',b.fmt,'pay',b.pay,'amt',b.amt,'at',private.ms(b.at),'state',b.state,'link',b.link,'stars',b.stars) order by b.at),'[]') from private.bookings b left join private.profiles s on s.id=b.student where b.tutor=v),
    'chats',(select coalesce(jsonb_object_agg(o.id,jsonb_build_object('name',o.name,'cls',o.cls,'left',private.msgs_left(v,o.id),
       'teach',exists(select 1 from private.bookings where tutor=v and student=o.id) or (not exists(select 1 from private.bookings where tutor=o.id and student=v) and (select sender=o.id from private.messages m where (m.sender=v and m.recipient=o.id) or (m.sender=o.id and m.recipient=v) order by m.id limit 1)),
       'subj',coalesce((select b.subj from private.bookings b where (b.tutor=v and b.student=o.id) or (b.tutor=o.id and b.student=v) order by b.created_at desc limit 1),(select subj from private.listings where user_id=o.id),''),
@@ -154,10 +157,10 @@ create function public.tutors() returns jsonb language plpgsql security definer 
 declare v uuid := private.me();
 begin
   return (select coalesce(jsonb_agg(jsonb_build_object('id',p.id,'name',p.name,'year',p.cls,'look',p.look,'id_checked',p.id_checked,
-    'subj',l.subj,'topics',l.topics,'bio',l.bio,'langs',l.langs,'cov',l.cov,'av',l.av,'one',l.one,'grp',l.grp,
+    'subj',l.subj,'topics',l.topics,'bio',l.bio,'langs',l.langs,'cov',l.cov,'av',l.av,'one',l.one,'grp',l.grp,'p_one',l.p_one,'p_grp',l.p_grp,'credit',l.credit,
     'earned',(select coalesce(sum(amt),0) from private.ledger g where g.user_id=p.id and g.kind='teach'),
-    'classes',(select count(*) from private.bookings b where b.tutor=p.id and b.state='done'),
-    'stamp',exists(select 1 from private.bookings b where b.tutor=p.id and b.state='done' and b.stars>=4),
+    'classes',(select count(*) from private.bookings b where b.tutor=p.id and b.state='done' and b.pay='credit'),
+    'stamp',exists(select 1 from private.bookings b where b.tutor=p.id and b.state='done' and b.pay='credit' and b.stars>=4),
     'avg',(select round(avg(stars),1) from private.bookings b where b.tutor=p.id and b.stars is not null),
     'count',(select count(*) from private.bookings b where b.tutor=p.id and b.stars is not null),
     'reviews',(select coalesce(jsonb_agg(jsonb_build_array(r.stars,r.review,r.name)),'[]') from (select b.stars,coalesce(b.review,'') review,coalesce(s.name,'Former student') name from private.bookings b left join private.profiles s on s.id=b.student where b.tutor=p.id and b.stars is not null order by b.at desc limit 30) r),
@@ -185,19 +188,22 @@ begin
 end $$;
 
 create function public.save_listing(j jsonb) returns void language plpgsql security definer set search_path='' as $$
-declare v uuid := private.me(); s text := btrim(coalesce(j->>'subj','')); t text := btrim(coalesce(j->>'topics','')); b text := btrim(coalesce(j->>'bio','')); a jsonb; l jsonb; c jsonb; o boolean := coalesce((j->>'one')::boolean,false); g boolean := coalesce((j->>'grp')::boolean,false);
+declare v uuid := private.me(); s text := btrim(coalesce(j->>'subj','')); t text := btrim(coalesce(j->>'topics','')); b text := btrim(coalesce(j->>'bio','')); a jsonb; l jsonb; c jsonb; o boolean := coalesce((j->>'one')::boolean,false); g boolean := coalesce((j->>'grp')::boolean,false); po int; pg int; cd boolean := coalesce((j->>'credit')::boolean,false);
 begin
   if s='' or length(s)>24 or length(t)>70 or length(b)>300 then raise exception 'Add a subject and keep your text short.'; end if;
   perform private.check_text(s||' . '||t||' . '||b);
   if not o and not g then raise exception 'Choose at least one session type.'; end if;
+  if o and coalesce(j->>'p_one','') ~ '^\d{1,5}$' then po := (j->>'p_one')::int; end if;
+  if g and coalesce(j->>'p_grp','') ~ '^\d{1,5}$' then pg := (j->>'p_grp')::int; end if;
+  if (o and coalesce(po,0) not between 1 and 10000) or (g and coalesce(pg,0) not between 1 and 10000) then raise exception 'Add a price an hour for each session type, from 1 to 10,000 rupees, without paise.'; end if;
   select coalesce(jsonb_agg(distinct x),'[]') into l from jsonb_array_elements_text(j->'langs') x where x in ('English','Hindi','Telugu','Tamil','Kannada','Malayalam','Marathi','Bengali','Gujarati','Punjabi','Urdu');
   if l='[]' then raise exception 'Choose at least one language you teach in.'; end if;
   select coalesce(jsonb_agg(x),'[]') into c from (select x from jsonb_array_elements_text(coalesce(j->'cov','[]')) x where length(x)<=90 limit 150) q;
   perform private.check_text((select string_agg(x,' . ') from jsonb_array_elements_text(c) x));
   select coalesce(jsonb_object_agg(q.k,q.h),'{}') into a from (select e.key k,jsonb_agg(distinct h::int) h from jsonb_each(j->'av') e, jsonb_array_elements_text(e.value) h where e.key in ('0','1','2','3','4','5','6') and h in ('9','14','17','19') group by e.key) q;
   if a='{}' then raise exception 'Choose at least one time you are free.'; end if;
-  insert into private.listings(user_id,subj,topics,bio,langs,cov,av,one,grp) values(v,s,t,b,l,c,a,o,g)
-  on conflict(user_id) do update set subj=s,topics=t,bio=b,langs=l,cov=c,av=a,one=o,grp=g,updated_at=now();
+  insert into private.listings(user_id,subj,topics,bio,langs,cov,av,one,grp,p_one,p_grp,credit) values(v,s,t,b,l,c,a,o,g,po,pg,cd)
+  on conflict(user_id) do update set subj=s,topics=t,bio=b,langs=l,cov=c,av=a,one=o,grp=g,p_one=po,p_grp=pg,credit=cd,updated_at=now();
 end $$;
 
 create function public.remove_listing() returns void language plpgsql security definer set search_path='' as $$
@@ -207,7 +213,7 @@ begin
   for b in select * from private.bookings where tutor=v and state='new' for update loop update private.bookings set state='no' where id=b.id; perform private.refund(b); end loop;
 end $$;
 
-create function public.book(p_tutor uuid,p_at bigint,p_fmt text,p_topic text) returns uuid language plpgsql security definer set search_path='' as $$
+create function public.book(p_tutor uuid,p_at bigint,p_fmt text,p_topic text,p_pay text,p_amt numeric) returns uuid language plpgsql security definer set search_path='' as $$
 declare v uuid := private.me(); l private.listings; t timestamptz := to_timestamp(p_at/1000.0); loc timestamp := to_timestamp(p_at/1000.0) at time zone 'Asia/Kolkata'; cost numeric; nid uuid; tp text := left(btrim(coalesce(p_topic,'')),90);
 begin
   perform 1 from private.profiles where id=v for update;
@@ -219,10 +225,13 @@ begin
   perform private.check_text(tp);
   if exists(select 1 from private.bookings where at=t and ((student=v and state in ('new','up')) or (tutor=v and state='up'))) then raise exception 'You already have a class at that time.'; end if;
   if exists(select 1 from private.bookings where at=t and state='up' and ((tutor=p_tutor and (p_fmt='one' or fmt='one')) or student=p_tutor)) then raise exception 'That time was just taken. Please pick another.'; end if;
-  cost := case p_fmt when 'group' then 0.5 else 1 end;
-  if private.balance(v)<cost then raise exception 'You do not have enough credits. Teach a class to earn one.'; end if;
-  insert into private.bookings(tutor,student,subj,topic,fmt,amt,at) values(p_tutor,v,l.subj,tp,p_fmt,cost,t) returning id into nid;
-  insert into private.ledger(user_id,amt,kind,what,booking) values(v,-cost,'book',l.subj||' class',nid);
+  if p_pay is null or p_pay not in ('money','credit') or (p_pay='credit' and not l.credit) then raise exception 'This tutor does not take credits.'; end if;
+  if (select count(*) from private.bookings where student=v and state='new' and at>now())>=5 then raise exception 'You already have 5 requests waiting. Wait for an answer or cancel one.'; end if;
+  if p_pay='money' then cost := case p_fmt when 'group' then l.p_grp else l.p_one end; else cost := case p_fmt when 'group' then 0.5 else 1 end; end if;
+  if cost is null or p_amt is distinct from cost then raise exception 'The price has changed. Close this and open the tutor again.'; end if;
+  if p_pay='credit' and private.balance(v)<cost then raise exception 'You do not have enough credits. Teach a class to earn one.'; end if;
+  insert into private.bookings(tutor,student,subj,topic,fmt,pay,amt,at) values(p_tutor,v,l.subj,tp,p_fmt,p_pay,cost,t) returning id into nid;
+  if p_pay='credit' then insert into private.ledger(user_id,amt,kind,what,booking) values(v,-cost,'book',l.subj||' class',nid); end if;
   return nid;
 end $$;
 
@@ -307,7 +316,7 @@ create function public.report_person(p_id uuid,p_reason text) returns void langu
 declare v uuid := private.me();
 begin
   if p_id=v or not exists(select 1 from private.profiles where id=p_id) then raise exception 'That person was not found.'; end if;
-  if p_reason is null or p_reason not in ('Bullying or insults','Asking for personal details','Sexual or unsafe messages','Not really a student','Something else') then raise exception 'Choose what happened.'; end if;
+  if p_reason is null or p_reason not in ('Bullying or insults','Asking for personal details','Sexual or unsafe messages','Not really a student','Payment problem or scam','Something else') then raise exception 'Choose what happened.'; end if;
   if (select count(*) from private.reports where reporter=v and created_at>now()-interval '1 day')>=20 then raise exception 'You have sent many reports today. Block this person instead.'; end if;
   insert into private.reports(reporter,reported,reporter_name,reported_name,reason,chat)
   select v,p_id,(select name from private.profiles where id=v),(select name from private.profiles where id=p_id),p_reason,
@@ -343,6 +352,6 @@ end $$;
 
 revoke all on all functions in schema private from public, anon, authenticated;
 do $$ declare f text; begin
-  foreach f in array array['my_state()','tutors()','save_profile(text,text,int,boolean)','save_listing(jsonb)','remove_listing()','book(uuid,bigint,text,text)','answer(uuid,boolean)','cancel(uuid)','finish(uuid,boolean)','review(uuid,int,text)','send(uuid,text)','seen(uuid)','block_person(uuid)','unblock_person(uuid)','report_person(uuid,text)','delete_account()','admin_reports()','admin_resolve(bigint)','admin_pause(uuid,boolean)'] loop
+  foreach f in array array['my_state()','tutors()','save_profile(text,text,int,boolean)','save_listing(jsonb)','remove_listing()','book(uuid,bigint,text,text,text,numeric)','answer(uuid,boolean)','cancel(uuid)','finish(uuid,boolean)','review(uuid,int,text)','send(uuid,text)','seen(uuid)','block_person(uuid)','unblock_person(uuid)','report_person(uuid,text)','delete_account()','admin_reports()','admin_resolve(bigint)','admin_pause(uuid,boolean)'] loop
     execute 'revoke all on function public.'||f||' from public, anon'; execute 'grant execute on function public.'||f||' to authenticated';
   end loop; end $$;
